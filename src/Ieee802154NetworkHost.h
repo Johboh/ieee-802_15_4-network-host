@@ -102,6 +102,16 @@ public:
      * Defaults to 10.
      */
     uint8_t receive_queue_size = 10;
+    /**
+     * @brief How many times to offer a firmware update over 802.15.4 to a node that fails it. See
+     * setPendingFirmwareIeee802154(). Defaults to 3.
+     */
+    uint8_t firmware_update_ieee802154_attempts = 3;
+    /**
+     * @brief When a firmware chunk is not available yet (FirmwareChunkStatus::NotAvailableYet), how long the node
+     * should wait before asking for it again. Defaults to 500 ms.
+     */
+    uint16_t firmware_chunk_retry_after_ms = 500;
   };
 
   /**
@@ -198,13 +208,98 @@ public:
   };
 
   /**
-   * Notify a node, when asking for data, that there is a new firmware available to download over WiFi.
-   * When the node asks for it, it will be delivered to the node.
+   * Notify a node, when asking for data, that there is a new firmware available to download over WiFi. For nodes built
+   * to update firmware over WiFi, which is the default for nodes on chips with WiFi. When the node asks for it, it will
+   * be delivered to the node.
    *
    * @param target_address the MAC address of the node to send firmware update information to.
    * @param firmware_update firmware update metadata.
    */
   void setPendingFirmwareWifi(uint64_t target_address, const FirmwareUpdateWifi &firmware_update);
+
+  /**
+   * A firmware update for a node to download over 802.15.4. See setPendingFirmwareIeee802154().
+   */
+  struct FirmwareUpdateIeee802154 {
+    uint32_t size; // Size of the firmware, in bytes.
+    char md5[32];  // MD5 hash of firmware, in lowercase hex. Does not include trailing \0
+    // Firmware version of the firmware, or 0 if unknown. A node that already runs this version skips the update.
+    uint32_t firmware_version = 0;
+  };
+
+  /**
+   * Notify a node, when asking for data, that there is a new firmware available to download over 802.15.4. For nodes
+   * built to update firmware over 802.15.4 instead of WiFi. The node then asks for the firmware in chunks, which are
+   * taken from the OnFirmwareChunkRequest callback, see setOnFirmwareChunkRequest().
+   *
+   * If the update fails, it is offered again on the next data request from the node, up to
+   * Configuration::firmware_update_ieee802154_attempts times in total. The offer is dropped when the node reports
+   * success, or reports a firmware version at least firmware_version in a message. Calling this again with the same
+   * firmware (size and MD5) lets an ongoing update continue, while a different firmware replaces the offer and aborts
+   * an ongoing update.
+   *
+   * @param target_address the MAC address of the node to send the firmware update to.
+   * @param firmware_update firmware update metadata.
+   */
+  void setPendingFirmwareIeee802154(uint64_t target_address, const FirmwareUpdateIeee802154 &firmware_update);
+
+  enum class FirmwareChunkStatus {
+    Available,       // The data has been filled in.
+    NotAvailableYet, // The node is asked to try again after Configuration::firmware_chunk_retry_after_ms.
+    Unavailable,     // The firmware update is aborted.
+  };
+
+  /**
+   * Called when a node asks for a chunk of a firmware offered with setPendingFirmwareIeee802154(). Called from the task
+   * that sends to nodes, so return quickly: if the data is not at hand, start getting it in the background and return
+   * FirmwareChunkStatus::NotAvailableYet.
+   *
+   * @param target_address the MAC address of the node asking.
+   * @param firmware_update the firmware the node asks for.
+   * @param offset offset in the firmware, in bytes.
+   * @param data where to put the firmware data.
+   * @param size number of bytes to put in data. At most 70, and only less for the last chunk of the firmware.
+   */
+  typedef std::function<FirmwareChunkStatus(uint64_t target_address, const FirmwareUpdateIeee802154 &firmware_update,
+                                            uint32_t offset, uint8_t *data, uint8_t size)>
+      OnFirmwareChunkRequest;
+
+  /**
+   * Set the callback that provides the firmware for setPendingFirmwareIeee802154(). Set before start().
+   */
+  void setOnFirmwareChunkRequest(OnFirmwareChunkRequest on_firmware_chunk_request) {
+    _on_firmware_chunk_request = on_firmware_chunk_request;
+  }
+
+  /**
+   * Result of a firmware update over 802.15.4, as reported by the node. Nodes do not report the result of a firmware
+   * update over WiFi.
+   */
+  enum class FirmwareUpdateResult : uint8_t {
+    Success = 0,        // Firmware written and verified. The node restarts with the new firmware.
+    AlreadyUpdated = 1, // The node already runs the offered firmware version.
+    Timeout = 2,        // The node stopped getting answers, or the firmware was not available in time.
+    Aborted = 3,        // The firmware became unavailable, see FirmwareChunkStatus::Unavailable.
+    Invalid = 4,        // MD5 mismatch, or not a valid firmware image.
+    FlashError = 5,     // No room for the firmware on the node, or writing to flash failed.
+  };
+
+  struct NodeFirmwareUpdateResult {
+    Ieee802154NetworkHost &host;
+    uint64_t source_address = 0;
+    FirmwareUpdateResult result = FirmwareUpdateResult::Success;
+    bool will_retry = false; // The update is offered again on the next data request from the node.
+  };
+
+  typedef std::function<void(Ieee802154NetworkHost::NodeFirmwareUpdateResult firmware_update_result)>
+      OnNodeFirmwareUpdateResult;
+
+  /**
+   * Set the callback for when a node reports the result of a firmware update over 802.15.4. Set before start().
+   */
+  void setOnNodeFirmwareUpdateResult(OnNodeFirmwareUpdateResult on_node_firmware_update_result) {
+    _on_node_firmware_update_result = on_node_firmware_update_result;
+  }
 
   /**
    * Notify a node, when asking for data, that there is payload available.
@@ -237,7 +332,22 @@ private:
   void onMessage(Ieee802154::Message message);
   void onDataRequest(Ieee802154::DataRequest request);
 
-  // Pending data taken for one data request, to be sent to the node.
+  // A firmware update over 802.15.4 offered to a node.
+  struct FirmwareUpdateIeee802154Offer {
+    FirmwareUpdateIeee802154 firmware_update = {};
+    uint32_t identifier = 0;    // Sent to the node in the offer, and in all messages for this firmware update.
+    uint8_t offers_left = 0;    // How many more times to offer it.
+    bool offer_pending = false; // Offer on the next data request from the node.
+  };
+
+  // Chunks of a firmware asked for by a node.
+  struct FirmwareChunkRequest {
+    uint32_t identifier = 0;
+    uint32_t offset = 0;
+    uint8_t count = 0;
+  };
+
+  // Pending data taken for one data request, or firmware chunks asked for, to be sent to the node.
   struct PendingDelivery {
     uint64_t address = 0;
     TickType_t requested_at = 0;
@@ -245,9 +355,16 @@ private:
     std::optional<std::vector<uint8_t>> payload;
     bool forget_host = false;
     std::optional<FirmwareUpdateWifi> firmware_wifi;
+    std::optional<FirmwareUpdateIeee802154Offer> firmware_ieee802154;
+    std::optional<FirmwareChunkRequest> firmware_chunk_request;
   };
 
+  void queueDelivery(PendingDelivery &&delivery);
   void deliver(const PendingDelivery &delivery);
+  void deliverFirmwareChunks(uint64_t address, const FirmwareChunkRequest &request);
+  void sendFirmwareChunkUnavailable(uint64_t address, uint32_t identifier, uint32_t offset, uint8_t reason);
+  void onFirmwareUpdateResult(uint64_t address, uint32_t identifier, uint8_t result);
+  void onNodeFirmwareVersion(uint64_t address, uint32_t firmware_version);
   void startDeliveryTask();
   void stopDeliveryTask();
   static void deliveryTask(void *pvParameters);
@@ -264,6 +381,8 @@ private:
   GCMEncryption _gcm_encryption;
   OnNodeMessage _on_node_message;
   OnNodeDataRequest _on_node_data_request;
+  OnFirmwareChunkRequest _on_firmware_chunk_request;
+  OnNodeFirmwareUpdateResult _on_node_firmware_update_result;
 
   // Pending states
 private:
@@ -274,6 +393,8 @@ private:
 
   // Map from MAC of node to firmware to send for that specific node.
   std::map<uint64_t, FirmwareUpdateWifi> _pending_firmware_wifi;
+  // Map from MAC of node to firmware update over 802.15.4 offered to that specific node.
+  std::map<uint64_t, FirmwareUpdateIeee802154Offer> _pending_firmware_ieee802154;
   // Map from MAC of node to payload to send for that specific node.
   std::map<uint64_t, std::vector<uint8_t>> _pending_payload;
   // Map from MAC of node to timestamp to send for that specific node.

@@ -19,6 +19,8 @@ constexpr uint32_t DELIVERY_TASK_STACK_SIZE = 6144;
 constexpr UBaseType_t DELIVERY_TASK_PRIORITY = 18;
 // Time to wait after a data request before sending, so the node is ready to receive.
 constexpr TickType_t DELIVERY_DELAY_TICKS = pdMS_TO_TICKS(20);
+// Most firmware chunks to send for one FirmwareChunkRequestV1, so one node cannot hold up the others for long.
+constexpr uint8_t MAX_FIRMWARE_CHUNKS_PER_REQUEST = 32;
 } // namespace
 
 Ieee802154NetworkHost::Ieee802154NetworkHost(Configuration configuration, OnNodeMessage on_node_message,
@@ -71,6 +73,7 @@ void Ieee802154NetworkHost::teardown() {
     std::scoped_lock lock(_pending_mutex);
     _have_pending_data.clear();
     _pending_firmware_wifi.clear();
+    _pending_firmware_ieee802154.clear();
     _pending_payload.clear();
     _pending_timestamp.clear();
     _pending_forget_host.clear();
@@ -80,14 +83,21 @@ void Ieee802154NetworkHost::teardown() {
 }
 
 void Ieee802154NetworkHost::onMessage(Ieee802154::Message message) {
-  ESP_LOGI(Ieee802154NetworkHostLog::TAG, "Got Message");
-  ESP_LOGI(Ieee802154NetworkHostLog::TAG, " -- source MAC: 0x%llx", message.source_address);
-  ESP_LOGI(Ieee802154NetworkHostLog::TAG, " -- destination MAC: 0x%llx", message.destination_address);
-  ESP_LOGI(Ieee802154NetworkHostLog::TAG, " -- RSSI: %d, LQI: %u", message.rssi, message.lqi);
-  ESP_LOGI(Ieee802154NetworkHostLog::TAG, " -- wire payload size: %d", message.payload_size);
   auto decrypted = _gcm_encryption.decrypt(
       message.payload, std::min(static_cast<size_t>(message.payload_size), sizeof(message.payload)));
-  ESP_LOGI(Ieee802154NetworkHostLog::TAG, " -- decrypted size: %d", decrypted.size());
+
+  // A node asks for firmware chunks hundreds of times during a firmware update, so only log those at debug level.
+  auto log_level =
+      (!decrypted.empty() && decrypted.data()[0] == Ieee802154NetworkShared::MESSAGE_ID_FIRMWARE_CHUNK_REQUEST_V1)
+          ? ESP_LOG_DEBUG
+          : ESP_LOG_INFO;
+  ESP_LOG_LEVEL_LOCAL(log_level, Ieee802154NetworkHostLog::TAG, "Got Message");
+  ESP_LOG_LEVEL_LOCAL(log_level, Ieee802154NetworkHostLog::TAG, " -- source MAC: 0x%llx", message.source_address);
+  ESP_LOG_LEVEL_LOCAL(log_level, Ieee802154NetworkHostLog::TAG, " -- destination MAC: 0x%llx",
+                      message.destination_address);
+  ESP_LOG_LEVEL_LOCAL(log_level, Ieee802154NetworkHostLog::TAG, " -- RSSI: %d, LQI: %u", message.rssi, message.lqi);
+  ESP_LOG_LEVEL_LOCAL(log_level, Ieee802154NetworkHostLog::TAG, " -- wire payload size: %d", message.payload_size);
+  ESP_LOG_LEVEL_LOCAL(log_level, Ieee802154NetworkHostLog::TAG, " -- decrypted size: %d", decrypted.size());
 
   if (decrypted.empty()) {
     return;
@@ -106,6 +116,7 @@ void Ieee802154NetworkHost::onMessage(Ieee802154::Message message) {
     Ieee802154NetworkShared::MessageV1 *messagev1 =
         reinterpret_cast<Ieee802154NetworkShared::MessageV1 *>(decrypted.data());
     ESP_LOGI(Ieee802154NetworkHostLog::TAG, "   -- Firmware version: %" PRIu32, messagev1->firmware_version);
+    onNodeFirmwareVersion(message.source_address, messagev1->firmware_version);
 
     if (_on_node_message) {
       Ieee802154NetworkHost::NodeMessage node_message = {
@@ -143,6 +154,41 @@ void Ieee802154NetworkHost::onMessage(Ieee802154::Message message) {
       ESP_LOGW(Ieee802154NetworkHostLog::TAG, " -- failed to send discovery response (last_error: %d)",
                result.last_error);
     }
+    break;
+  }
+
+  case Ieee802154NetworkShared::MESSAGE_ID_FIRMWARE_CHUNK_REQUEST_V1: {
+    ESP_LOGD(Ieee802154NetworkHostLog::TAG, " -- Got FirmwareChunkRequestV1");
+    if (decrypted.size() < sizeof(Ieee802154NetworkShared::FirmwareChunkRequestV1)) {
+      ESP_LOGW(Ieee802154NetworkHostLog::TAG, " -- Firmware chunk request packet too small: %d bytes",
+               decrypted.size());
+      break;
+    }
+    Ieee802154NetworkShared::FirmwareChunkRequestV1 *request =
+        reinterpret_cast<Ieee802154NetworkShared::FirmwareChunkRequestV1 *>(decrypted.data());
+    PendingDelivery delivery;
+    delivery.address = message.source_address;
+    // The node is already listening, so send right away.
+    delivery.requested_at = xTaskGetTickCount() - DELIVERY_DELAY_TICKS;
+    delivery.firmware_chunk_request = FirmwareChunkRequest{
+        .identifier = request->identifier,
+        .offset = request->offset,
+        .count = request->count,
+    };
+    queueDelivery(std::move(delivery));
+    break;
+  }
+
+  case Ieee802154NetworkShared::MESSAGE_ID_FIRMWARE_OTA_RESULT_V1: {
+    ESP_LOGI(Ieee802154NetworkHostLog::TAG, " -- Got FirmwareOtaResultV1");
+    if (decrypted.size() < sizeof(Ieee802154NetworkShared::FirmwareOtaResultV1)) {
+      ESP_LOGW(Ieee802154NetworkHostLog::TAG, " -- Firmware update result packet too small: %d bytes",
+               decrypted.size());
+      break;
+    }
+    Ieee802154NetworkShared::FirmwareOtaResultV1 *result =
+        reinterpret_cast<Ieee802154NetworkShared::FirmwareOtaResultV1 *>(decrypted.data());
+    onFirmwareUpdateResult(message.source_address, result->identifier, result->result);
     break;
   }
 
@@ -199,6 +245,17 @@ void Ieee802154NetworkHost::onDataRequest(Ieee802154::DataRequest request) {
         _pending_firmware_wifi.erase(firmware_wifi);
       }
 
+      // Kept after the offer, to serve the firmware chunks.
+      auto firmware_ieee802154 = _pending_firmware_ieee802154.find(request.source_address);
+      if (firmware_ieee802154 != _pending_firmware_ieee802154.end() && firmware_ieee802154->second.offer_pending) {
+        has_firmware = true;
+        firmware_ieee802154->second.offer_pending = false;
+        if (firmware_ieee802154->second.offers_left > 0) {
+          firmware_ieee802154->second.offers_left--;
+        }
+        delivery.firmware_ieee802154 = firmware_ieee802154->second;
+      }
+
       _have_pending_data.erase(request.source_address);
     } else {
       // Nothing to send. Make sure the radio does not keep telling this node there is data, or it would ask on every
@@ -226,6 +283,10 @@ void Ieee802154NetworkHost::onDataRequest(Ieee802154::DataRequest request) {
     return;
   }
 
+  queueDelivery(std::move(delivery));
+}
+
+void Ieee802154NetworkHost::queueDelivery(PendingDelivery &&delivery) {
   // Send from the delivery task, so frames from other nodes can be handled meanwhile.
   if (_delivery_queue != nullptr) {
     auto queued = new (std::nothrow) PendingDelivery(std::move(delivery));
@@ -241,11 +302,20 @@ void Ieee802154NetworkHost::onDataRequest(Ieee802154::DataRequest request) {
 
   // Upon receiving data request, and we did indicate that we had data, we should wait a bit then start sending our
   // data.
-  vTaskDelay(DELIVERY_DELAY_TICKS);
+  auto elapsed = xTaskGetTickCount() - delivery.requested_at;
+  if (elapsed < DELIVERY_DELAY_TICKS) {
+    vTaskDelay(DELIVERY_DELAY_TICKS - elapsed);
+  }
   deliver(delivery);
 }
 
 void Ieee802154NetworkHost::deliver(const PendingDelivery &delivery) {
+  // Firmware chunks asked for by the node. Not pending data, so nothing else to send.
+  if (delivery.firmware_chunk_request.has_value()) {
+    deliverFirmwareChunks(delivery.address, *delivery.firmware_chunk_request);
+    return;
+  }
+
   // Timestamp
   if (delivery.timestamp.has_value()) {
     uint64_t timestamp = 0;
@@ -412,6 +482,34 @@ void Ieee802154NetworkHost::deliver(const PendingDelivery &delivery) {
     _ieee802154.clearLastKnownSequenceNumberFor(delivery.address);
   }
 
+  // Firmware update over 802.15.4. The node asks for the firmware after the pending data.
+  if (delivery.firmware_ieee802154.has_value()) {
+    Ieee802154NetworkShared::PendingFirmwareOtaResponseV1 response = {
+        .identifier = delivery.firmware_ieee802154->identifier,
+        .size = delivery.firmware_ieee802154->firmware_update.size,
+        .md5 = {},
+        .firmware_version = delivery.firmware_ieee802154->firmware_update.firmware_version,
+    };
+    memcpy(response.md5, delivery.firmware_ieee802154->firmware_update.md5, sizeof(response.md5));
+
+    auto encrypted = _gcm_encryption.encrypt(&response, sizeof(response));
+    if (encrypted.empty()) {
+      ESP_LOGE(Ieee802154NetworkHostLog::TAG, " -- failed to encrypt firmware update offer");
+    } else {
+      auto result =
+          _ieee802154.transmit(delivery.address, encrypted.data(), encrypted.size(), _configuration.data_frame_retries);
+      if (result == Ieee802154::TransmitResult::Failure) {
+        ESP_LOGW(Ieee802154NetworkHostLog::TAG,
+                 " -- failed to send firmware update offer to node (attempts: %u, errors: %u, last_error: %d)",
+                 result.attempts, result.errors, result.last_error);
+      } else {
+        ESP_LOGI(Ieee802154NetworkHostLog::TAG,
+                 " -- sent firmware update offer to node (attempts: %u, ACK RSSI: %d, LQI: %u)", result.attempts,
+                 result.ack_rssi, result.ack_lqi);
+      }
+    }
+  }
+
   // Tell the node that there is nothing more, so it can stop listening right away instead of waiting for a timeout.
   // Nodes that don't know this message ignore it. Not needed after forget host, as the node stops listening then.
   if (!delivery.forget_host) {
@@ -449,6 +547,184 @@ void Ieee802154NetworkHost::setPendingFirmwareWifi(uint64_t target_address, cons
     _pending_firmware_wifi[target_address] = firmware_update;
     _have_pending_data.emplace(target_address);
     _ieee802154.setPending(target_address);
+  }
+}
+
+void Ieee802154NetworkHost::setPendingFirmwareIeee802154(uint64_t target_address,
+                                                         const FirmwareUpdateIeee802154 &firmware_update) {
+  std::scoped_lock lock(_pending_mutex);
+  auto &offer = _pending_firmware_ieee802154[target_address];
+  bool same_firmware = offer.identifier != 0 && offer.firmware_update.size == firmware_update.size &&
+                       memcmp(offer.firmware_update.md5, firmware_update.md5, sizeof(firmware_update.md5)) == 0;
+  offer.firmware_update = firmware_update;
+  if (!same_firmware) {
+    // A new identifier, so chunk requests for an earlier firmware are aborted instead of served from this one.
+    do {
+      offer.identifier = esp_random();
+    } while (offer.identifier == 0);
+  }
+  offer.offers_left = std::max(_configuration.firmware_update_ieee802154_attempts, (uint8_t)1);
+  offer.offer_pending = true;
+  _have_pending_data.emplace(target_address);
+  _ieee802154.setPending(target_address);
+}
+
+void Ieee802154NetworkHost::deliverFirmwareChunks(uint64_t address, const FirmwareChunkRequest &request) {
+  using namespace Ieee802154NetworkShared;
+
+  std::optional<FirmwareUpdateIeee802154> firmware_update;
+  {
+    std::scoped_lock lock(_pending_mutex);
+    auto offer = _pending_firmware_ieee802154.find(address);
+    if (offer != _pending_firmware_ieee802154.end() && offer->second.identifier == request.identifier) {
+      firmware_update = offer->second.firmware_update;
+    }
+  }
+
+  if (!firmware_update || request.offset >= firmware_update->size || !_on_firmware_chunk_request) {
+    ESP_LOGW(Ieee802154NetworkHostLog::TAG,
+             " -- node 0x%llx asked for firmware that is not offered (identifier: %" PRIu32 ", offset: %" PRIu32
+             "), aborting",
+             address, request.identifier, request.offset);
+    sendFirmwareChunkUnavailable(address, request.identifier, request.offset, FIRMWARE_CHUNK_UNAVAILABLE_ABORT);
+    return;
+  }
+
+  uint8_t buffer[sizeof(FirmwareChunkResponseV1) + FIRMWARE_CHUNK_MAX_DATA_SIZE];
+  FirmwareChunkResponseV1 *response = reinterpret_cast<FirmwareChunkResponseV1 *>(buffer);
+  auto count = std::min(request.count, MAX_FIRMWARE_CHUNKS_PER_REQUEST);
+  for (uint8_t i = 0; i < count; ++i) {
+    uint32_t offset = request.offset + i * FIRMWARE_CHUNK_MAX_DATA_SIZE;
+    if (offset >= firmware_update->size) {
+      break;
+    }
+
+    uint8_t size = std::min<uint32_t>(FIRMWARE_CHUNK_MAX_DATA_SIZE, firmware_update->size - offset);
+    auto status = _on_firmware_chunk_request(address, *firmware_update, offset, response->data, size);
+    if (status != FirmwareChunkStatus::Available) {
+      ESP_LOGD(Ieee802154NetworkHostLog::TAG, " -- firmware chunk at offset %" PRIu32 " not available (status: %d)",
+               offset, static_cast<int>(status));
+      sendFirmwareChunkUnavailable(address, request.identifier, offset,
+                                   status == FirmwareChunkStatus::NotAvailableYet
+                                       ? FIRMWARE_CHUNK_UNAVAILABLE_RETRY_LATER
+                                       : FIRMWARE_CHUNK_UNAVAILABLE_ABORT);
+      return;
+    }
+
+    response->id = MESSAGE_ID_FIRMWARE_CHUNK_RESPONSE_V1;
+    response->identifier = request.identifier;
+    response->offset = offset;
+    auto encrypted = _gcm_encryption.encrypt(buffer, sizeof(FirmwareChunkResponseV1) + size);
+    if (encrypted.empty()) {
+      ESP_LOGE(Ieee802154NetworkHostLog::TAG, " -- failed to encrypt firmware chunk");
+      return;
+    }
+    auto result = _ieee802154.transmit(address, encrypted.data(), encrypted.size(), _configuration.data_frame_retries);
+    if (result == Ieee802154::TransmitResult::Failure) {
+      // The node asks again for what it is missing.
+      ESP_LOGW(Ieee802154NetworkHostLog::TAG,
+               " -- failed to send firmware chunk at offset %" PRIu32
+               " to node 0x%llx (attempts: %u, errors: %u, last_error: %d)",
+               offset, address, result.attempts, result.errors, result.last_error);
+      return;
+    }
+  }
+  ESP_LOGD(Ieee802154NetworkHostLog::TAG, " -- sent firmware chunks at offset %" PRIu32 " to node 0x%llx",
+           request.offset, address);
+}
+
+void Ieee802154NetworkHost::sendFirmwareChunkUnavailable(uint64_t address, uint32_t identifier, uint32_t offset,
+                                                         uint8_t reason) {
+  Ieee802154NetworkShared::FirmwareChunkUnavailableResponseV1 response = {
+      .identifier = identifier,
+      .offset = offset,
+      .reason = reason,
+      .retry_after_ms = _configuration.firmware_chunk_retry_after_ms,
+  };
+  auto encrypted = _gcm_encryption.encrypt(&response, sizeof(response));
+  if (encrypted.empty()) {
+    ESP_LOGE(Ieee802154NetworkHostLog::TAG, " -- failed to encrypt firmware chunk unavailable response");
+    return;
+  }
+  auto result = _ieee802154.transmit(address, encrypted.data(), encrypted.size(), _configuration.data_frame_retries);
+  if (result == Ieee802154::TransmitResult::Failure) {
+    ESP_LOGW(Ieee802154NetworkHostLog::TAG,
+             " -- failed to send firmware chunk unavailable to node 0x%llx (attempts: %u, errors: %u, last_error: %d)",
+             address, result.attempts, result.errors, result.last_error);
+  }
+}
+
+void Ieee802154NetworkHost::onFirmwareUpdateResult(uint64_t address, uint32_t identifier, uint8_t result) {
+  bool will_retry = false;
+  {
+    std::scoped_lock lock(_pending_mutex);
+    auto offer = _pending_firmware_ieee802154.find(address);
+    if (offer == _pending_firmware_ieee802154.end() || offer->second.identifier != identifier) {
+      ESP_LOGW(Ieee802154NetworkHostLog::TAG,
+               " -- firmware update result %u from node 0x%llx for a firmware that is not offered (identifier: %" PRIu32
+               ")",
+               result, address, identifier);
+      return;
+    }
+
+    bool done = result == Ieee802154NetworkShared::FIRMWARE_OTA_RESULT_SUCCESS ||
+                result == Ieee802154NetworkShared::FIRMWARE_OTA_RESULT_ALREADY_UPDATED;
+    will_retry = !done && offer->second.offers_left > 0;
+    if (will_retry) {
+      offer->second.offer_pending = true;
+      _have_pending_data.emplace(address);
+      _ieee802154.setPending(address);
+    } else {
+      _pending_firmware_ieee802154.erase(offer);
+    }
+  }
+
+  if (result == Ieee802154NetworkShared::FIRMWARE_OTA_RESULT_SUCCESS) {
+    // Node restarts with the new firmware, and might start over with the same sequence number.
+    _ieee802154.clearLastKnownSequenceNumberFor(address);
+  }
+
+  ESP_LOGI(Ieee802154NetworkHostLog::TAG, " -- firmware update result %u from node 0x%llx%s", result, address,
+           will_retry ? ", offering again on next data request" : "");
+  if (_on_node_firmware_update_result) {
+    _on_node_firmware_update_result({
+        .host = *this,
+        .source_address = address,
+        .result = static_cast<FirmwareUpdateResult>(result),
+        .will_retry = will_retry,
+    });
+  }
+}
+
+void Ieee802154NetworkHost::onNodeFirmwareVersion(uint64_t address, uint32_t firmware_version) {
+  std::scoped_lock lock(_pending_mutex);
+  auto offer = _pending_firmware_ieee802154.find(address);
+  if (offer == _pending_firmware_ieee802154.end()) {
+    return;
+  }
+
+  auto offered_version = offer->second.firmware_update.firmware_version;
+  if (offered_version != 0 && firmware_version >= offered_version) {
+    ESP_LOGI(Ieee802154NetworkHostLog::TAG,
+             "   -- node runs firmware version %" PRIu32 ", dropping firmware update offer for version %" PRIu32,
+             firmware_version, offered_version);
+    _pending_firmware_ieee802154.erase(offer);
+    return;
+  }
+
+  // A node only sends messages when not updating, so an offer that was taken without a result has failed, like when the
+  // node lost power during the update.
+  if (!offer->second.offer_pending) {
+    if (offer->second.offers_left > 0) {
+      ESP_LOGW(Ieee802154NetworkHostLog::TAG,
+               "   -- firmware update offer taken without a result, offering again on next data request");
+      offer->second.offer_pending = true;
+      _have_pending_data.emplace(address);
+      _ieee802154.setPending(address);
+    } else {
+      ESP_LOGW(Ieee802154NetworkHostLog::TAG, "   -- firmware update offer taken without a result, giving up");
+      _pending_firmware_ieee802154.erase(offer);
+    }
   }
 }
 
