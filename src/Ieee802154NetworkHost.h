@@ -187,7 +187,10 @@ public:
    */
   void setPendingTimestamp(uint64_t target_address, std::optional<uint64_t> timestamp = std::nullopt);
 
-  struct FirmwareUpdate {
+  /**
+   * A firmware update for a node to download over WiFi. See setPendingFirmwareWifi().
+   */
+  struct FirmwareUpdateWifi {
     char wifi_ssid[32];     // WiFi SSID that node should connect to.
     char wifi_password[32]; // WiFi password that the node should connect to.
     char url[74];           // url where to find firmware binary. Note the max URL length.
@@ -195,13 +198,13 @@ public:
   };
 
   /**
-   * Notify a node, when asking for data, that there is a new firmware available.
+   * Notify a node, when asking for data, that there is a new firmware available to download over WiFi.
    * When the node asks for it, it will be delivered to the node.
    *
    * @param target_address the MAC address of the node to send firmware update information to.
    * @param firmware_update firmware update metadata.
    */
-  void setPendingFirmware(uint64_t target_address, const FirmwareUpdate &firmware_update);
+  void setPendingFirmwareWifi(uint64_t target_address, const FirmwareUpdateWifi &firmware_update);
 
   /**
    * Notify a node, when asking for data, that there is payload available.
@@ -241,7 +244,7 @@ private:
     std::optional<std::optional<uint64_t>> timestamp;
     std::optional<std::vector<uint8_t>> payload;
     bool forget_host = false;
-    std::optional<FirmwareUpdate> firmware;
+    std::optional<FirmwareUpdateWifi> firmware_wifi;
   };
 
   void deliver(const PendingDelivery &delivery);
@@ -270,7 +273,7 @@ private:
   std::set<uint64_t> _have_pending_data;
 
   // Map from MAC of node to firmware to send for that specific node.
-  std::map<uint64_t, FirmwareUpdate> _pending_firmware;
+  std::map<uint64_t, FirmwareUpdateWifi> _pending_firmware_wifi;
   // Map from MAC of node to payload to send for that specific node.
   std::map<uint64_t, std::vector<uint8_t>> _pending_payload;
   // Map from MAC of node to timestamp to send for that specific node.

@@ -70,7 +70,7 @@ void Ieee802154NetworkHost::teardown() {
   {
     std::scoped_lock lock(_pending_mutex);
     _have_pending_data.clear();
-    _pending_firmware.clear();
+    _pending_firmware_wifi.clear();
     _pending_payload.clear();
     _pending_timestamp.clear();
     _pending_forget_host.clear();
@@ -192,11 +192,11 @@ void Ieee802154NetworkHost::onDataRequest(Ieee802154::DataRequest request) {
         _pending_forget_host.erase(forget_it);
       }
 
-      auto firmware = _pending_firmware.find(request.source_address);
-      if (firmware != _pending_firmware.end()) {
+      auto firmware_wifi = _pending_firmware_wifi.find(request.source_address);
+      if (firmware_wifi != _pending_firmware_wifi.end()) {
         has_firmware = true;
-        delivery.firmware = firmware->second;
-        _pending_firmware.erase(firmware);
+        delivery.firmware_wifi = firmware_wifi->second;
+        _pending_firmware_wifi.erase(firmware_wifi);
       }
 
       _have_pending_data.erase(request.source_address);
@@ -337,7 +337,7 @@ void Ieee802154NetworkHost::deliver(const PendingDelivery &delivery) {
   }
 
   // Firmware
-  if (delivery.firmware.has_value()) {
+  if (delivery.firmware_wifi.has_value()) {
     // Set same unique identifier for all firmware packages.
     uint32_t identifier = esp_random();
 
@@ -345,8 +345,8 @@ void Ieee802154NetworkHost::deliver(const PendingDelivery &delivery) {
     // Need to send three packages here.
 
     Ieee802154NetworkShared::PendingFirmwareWifiCredentialsResponseV1 wifi_response = {};
-    strncpy(wifi_response.wifi_ssid, delivery.firmware->wifi_ssid, sizeof(wifi_response.wifi_ssid));
-    strncpy(wifi_response.wifi_password, delivery.firmware->wifi_password, sizeof(wifi_response.wifi_password));
+    strncpy(wifi_response.wifi_ssid, delivery.firmware_wifi->wifi_ssid, sizeof(wifi_response.wifi_ssid));
+    strncpy(wifi_response.wifi_password, delivery.firmware_wifi->wifi_password, sizeof(wifi_response.wifi_password));
     wifi_response.identifier = identifier;
 
     auto encrypted = _gcm_encryption.encrypt(&wifi_response, sizeof(wifi_response));
@@ -367,7 +367,7 @@ void Ieee802154NetworkHost::deliver(const PendingDelivery &delivery) {
     }
 
     Ieee802154NetworkShared::PendingFirmwareChecksumResponseV1 checksum_response = {};
-    strncpy(checksum_response.md5, delivery.firmware->md5, sizeof(checksum_response.md5));
+    strncpy(checksum_response.md5, delivery.firmware_wifi->md5, sizeof(checksum_response.md5));
     checksum_response.identifier = identifier;
 
     encrypted = _gcm_encryption.encrypt(&checksum_response, sizeof(checksum_response));
@@ -388,7 +388,7 @@ void Ieee802154NetworkHost::deliver(const PendingDelivery &delivery) {
     }
 
     Ieee802154NetworkShared::PendingFirmwareUrlResponseV1 url_response = {};
-    strncpy(url_response.url, delivery.firmware->url, sizeof(url_response.url));
+    strncpy(url_response.url, delivery.firmware_wifi->url, sizeof(url_response.url));
     url_response.identifier = identifier;
 
     encrypted = _gcm_encryption.encrypt(&url_response, sizeof(url_response));
@@ -443,10 +443,10 @@ void Ieee802154NetworkHost::deliver(const PendingDelivery &delivery) {
   }
 }
 
-void Ieee802154NetworkHost::setPendingFirmware(uint64_t target_address, const FirmwareUpdate &firmware_update) {
+void Ieee802154NetworkHost::setPendingFirmwareWifi(uint64_t target_address, const FirmwareUpdateWifi &firmware_update) {
   {
     std::scoped_lock lock(_pending_mutex);
-    _pending_firmware[target_address] = firmware_update;
+    _pending_firmware_wifi[target_address] = firmware_update;
     _have_pending_data.emplace(target_address);
     _ieee802154.setPending(target_address);
   }
