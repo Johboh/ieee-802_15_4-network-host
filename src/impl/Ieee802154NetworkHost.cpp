@@ -382,6 +382,28 @@ void Ieee802154NetworkHost::onDataRequest(Ieee802154::DataRequest request) {
     _ieee802154.clearLastKnownSequenceNumberFor(request.source_address);
   }
 
+  // Tell the node that there is nothing more, so it can stop listening right away instead of waiting for a timeout.
+  // Nodes that don't know this message ignore it. Not needed after forget host, as the node stops listening then.
+  if (!forget_host_to_send) {
+    Ieee802154NetworkShared::PendingCompleteResponseV1 response;
+    auto encrypted = _gcm_encryption.encrypt(&response, sizeof(response));
+    if (encrypted.empty()) {
+      ESP_LOGE(Ieee802154NetworkHostLog::TAG, " -- failed to encrypt pending complete response");
+    } else {
+      auto result = _ieee802154.transmit(request.source_address, encrypted.data(), encrypted.size(),
+                                         _configuration.data_frame_retries);
+      if (result == Ieee802154::TransmitResult::Failure) {
+        ESP_LOGW(Ieee802154NetworkHostLog::TAG,
+                 " -- failed to send pending complete to node (attempts: %u, errors: %u, last_error: %d)",
+                 result.attempts, result.errors, result.last_error);
+      } else {
+        ESP_LOGI(Ieee802154NetworkHostLog::TAG,
+                 " -- sent pending complete to node (attempts: %u, ACK RSSI: %d, LQI: %u)", result.attempts,
+                 result.ack_rssi, result.ack_lqi);
+      }
+    }
+  }
+
   // We are done processing this node. Keep the pending bit if new data was queued while we were sending.
   {
     std::scoped_lock lock(_pending_mutex);
