@@ -11,13 +11,24 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
+namespace {
+// Deliveries that can wait while another node is being sent to. When full, data is sent from the receive task instead.
+constexpr UBaseType_t DELIVERY_QUEUE_SIZE = 8;
+constexpr uint32_t DELIVERY_TASK_STACK_SIZE = 6144;
+// Below the radio receive task (20), so receiving is not held up by sending.
+constexpr UBaseType_t DELIVERY_TASK_PRIORITY = 18;
+// Time to wait after a data request before sending, so the node is ready to receive.
+constexpr TickType_t DELIVERY_DELAY_TICKS = pdMS_TO_TICKS(20);
+} // namespace
+
 Ieee802154NetworkHost::Ieee802154NetworkHost(Configuration configuration, OnNodeMessage on_node_message,
                                              OnNodeDataRequest on_node_data_request,
                                              OnPromiscuousFrame on_promiscuous_frame)
     : _ieee802154({.channel = configuration.channel,
                    .pan_id = configuration.pan_id,
                    .tx_power = configuration.tx_power,
-                   .promiscuous_mode = configuration.promiscuous_mode},
+                   .promiscuous_mode = configuration.promiscuous_mode,
+                   .receive_queue_size = configuration.receive_queue_size},
                   std::bind(&Ieee802154NetworkHost::onMessage, this, std::placeholders::_1),
                   std::bind(&Ieee802154NetworkHost::onDataRequest, this, std::placeholders::_1)),
       _configuration(configuration),
@@ -41,6 +52,8 @@ bool Ieee802154NetworkHost::start() {
     return false;
   }
 
+  startDeliveryTask();
+
   _initialized = true;
   return true;
 }
@@ -50,7 +63,9 @@ void Ieee802154NetworkHost::teardown() {
     return;
   }
 
+  // Stop the radio first: no more data requests are received, and any send in progress fails fast.
   _ieee802154.teardown();
+  stopDeliveryTask();
 
   {
     std::scoped_lock lock(_pending_mutex);
@@ -142,10 +157,9 @@ void Ieee802154NetworkHost::onDataRequest(Ieee802154::DataRequest request) {
   ESP_LOGI(Ieee802154NetworkHostLog::TAG, " -- source MAC: 0x%llx", request.source_address);
   ESP_LOGI(Ieee802154NetworkHostLog::TAG, " -- RSSI: %d, LQI: %u", request.rssi, request.lqi);
 
-  std::optional<std::optional<uint64_t>> timestamp_to_send;
-  std::optional<std::vector<uint8_t>> payload_to_send;
-  bool forget_host_to_send = false;
-  std::optional<FirmwareUpdate> firmware_to_send;
+  PendingDelivery delivery;
+  delivery.address = request.source_address;
+  delivery.requested_at = xTaskGetTickCount();
 
   bool has_pending = false;
   bool has_firmware = false;
@@ -160,28 +174,28 @@ void Ieee802154NetworkHost::onDataRequest(Ieee802154::DataRequest request) {
       auto timestamp_opt = _pending_timestamp.find(request.source_address);
       if (timestamp_opt != _pending_timestamp.end()) {
         has_timestamp = true;
-        timestamp_to_send = timestamp_opt->second;
+        delivery.timestamp = timestamp_opt->second;
         _pending_timestamp.erase(timestamp_opt);
       }
 
       auto payload = _pending_payload.find(request.source_address);
       if (payload != _pending_payload.end()) {
         has_payload = true;
-        payload_to_send = std::move(payload->second);
+        delivery.payload = std::move(payload->second);
         _pending_payload.erase(payload);
       }
 
       auto forget_it = _pending_forget_host.find(request.source_address);
       if (forget_it != _pending_forget_host.end()) {
         has_forget_host = true;
-        forget_host_to_send = true;
+        delivery.forget_host = true;
         _pending_forget_host.erase(forget_it);
       }
 
       auto firmware = _pending_firmware.find(request.source_address);
       if (firmware != _pending_firmware.end()) {
         has_firmware = true;
-        firmware_to_send = firmware->second;
+        delivery.firmware = firmware->second;
         _pending_firmware.erase(firmware);
       }
 
@@ -212,15 +226,31 @@ void Ieee802154NetworkHost::onDataRequest(Ieee802154::DataRequest request) {
     return;
   }
 
+  // Send from the delivery task, so frames from other nodes can be handled meanwhile.
+  if (_delivery_queue != nullptr) {
+    auto queued = new (std::nothrow) PendingDelivery(std::move(delivery));
+    if (queued != nullptr && xQueueSend(_delivery_queue, &queued, 0) == pdTRUE) {
+      return;
+    }
+    if (queued != nullptr) {
+      delivery = std::move(*queued);
+      delete queued;
+    }
+    ESP_LOGW(Ieee802154NetworkHostLog::TAG, " -- delivery queue full, sending from receive task");
+  }
+
   // Upon receiving data request, and we did indicate that we had data, we should wait a bit then start sending our
   // data.
-  vTaskDelay(20 / portTICK_PERIOD_MS);
+  vTaskDelay(DELIVERY_DELAY_TICKS);
+  deliver(delivery);
+}
 
+void Ieee802154NetworkHost::deliver(const PendingDelivery &delivery) {
   // Timestamp
-  if (timestamp_to_send.has_value()) {
+  if (delivery.timestamp.has_value()) {
     uint64_t timestamp = 0;
-    if (timestamp_to_send.value()) {
-      timestamp = timestamp_to_send.value().value();
+    if (delivery.timestamp.value()) {
+      timestamp = delivery.timestamp.value().value();
     } else {
       // Timestamp in UTC.
       time_t now = time(nullptr);
@@ -236,8 +266,8 @@ void Ieee802154NetworkHost::onDataRequest(Ieee802154::DataRequest request) {
     if (encrypted.empty()) {
       ESP_LOGE(Ieee802154NetworkHostLog::TAG, " -- failed to encrypt timestamp");
     } else {
-      auto result = _ieee802154.transmit(request.source_address, encrypted.data(), encrypted.size(),
-                                         _configuration.data_frame_retries);
+      auto result =
+          _ieee802154.transmit(delivery.address, encrypted.data(), encrypted.size(), _configuration.data_frame_retries);
       if (result == Ieee802154::TransmitResult::Failure) {
         ESP_LOGW(Ieee802154NetworkHostLog::TAG,
                  " -- failed to send timestamp to node (attempts: %u, errors: %u, last_error: %d)", result.attempts,
@@ -250,10 +280,10 @@ void Ieee802154NetworkHost::onDataRequest(Ieee802154::DataRequest request) {
   }
 
   // Payload
-  if (payload_to_send.has_value()) {
-    ESP_LOGI(Ieee802154NetworkHostLog::TAG, " -- got payload with size %d to send to node", payload_to_send->size());
+  if (delivery.payload.has_value()) {
+    ESP_LOGI(Ieee802154NetworkHostLog::TAG, " -- got payload with size %d to send to node", delivery.payload->size());
 
-    auto wire_message_size = sizeof(Ieee802154NetworkShared::PendingPayloadResponseV1) + payload_to_send->size();
+    auto wire_message_size = sizeof(Ieee802154NetworkShared::PendingPayloadResponseV1) + delivery.payload->size();
     std::unique_ptr<uint8_t[]> buffer(new (std::nothrow) uint8_t[wire_message_size]);
     if (!buffer) {
       ESP_LOGE(Ieee802154NetworkHostLog::TAG, " -- failed to allocate memory for payload response");
@@ -261,15 +291,15 @@ void Ieee802154NetworkHost::onDataRequest(Ieee802154::DataRequest request) {
       Ieee802154NetworkShared::PendingPayloadResponseV1 *wire_message =
           reinterpret_cast<Ieee802154NetworkShared::PendingPayloadResponseV1 *>(buffer.get());
       wire_message->id = Ieee802154NetworkShared::MESSAGE_ID_PENDING_PAYLOAD_RESPONSE_V1;
-      if (!payload_to_send->empty()) {
-        memcpy(wire_message->payload, payload_to_send->data(), payload_to_send->size());
+      if (!delivery.payload->empty()) {
+        memcpy(wire_message->payload, delivery.payload->data(), delivery.payload->size());
       }
 
       auto encrypted = _gcm_encryption.encrypt(wire_message, wire_message_size);
       if (encrypted.empty()) {
         ESP_LOGE(Ieee802154NetworkHostLog::TAG, " -- failed to encrypt payload");
       } else {
-        auto result = _ieee802154.transmit(request.source_address, encrypted.data(), encrypted.size(),
+        auto result = _ieee802154.transmit(delivery.address, encrypted.data(), encrypted.size(),
                                            _configuration.data_frame_retries);
         if (result == Ieee802154::TransmitResult::Failure) {
           ESP_LOGW(Ieee802154NetworkHostLog::TAG,
@@ -284,14 +314,14 @@ void Ieee802154NetworkHost::onDataRequest(Ieee802154::DataRequest request) {
   }
 
   // Forget host
-  if (forget_host_to_send) {
+  if (delivery.forget_host) {
     Ieee802154NetworkShared::ForgetHostResponseV1 response;
     auto encrypted = _gcm_encryption.encrypt(&response, sizeof(response));
     if (encrypted.empty()) {
       ESP_LOGE(Ieee802154NetworkHostLog::TAG, " -- failed to encrypt forget host response");
     } else {
-      auto result = _ieee802154.transmit(request.source_address, encrypted.data(), encrypted.size(),
-                                         _configuration.data_frame_retries);
+      auto result =
+          _ieee802154.transmit(delivery.address, encrypted.data(), encrypted.size(), _configuration.data_frame_retries);
       if (result == Ieee802154::TransmitResult::Failure) {
         ESP_LOGW(Ieee802154NetworkHostLog::TAG,
                  " -- failed to send forget host to node (attempts: %u, errors: %u, last_error: %d)", result.attempts,
@@ -303,11 +333,11 @@ void Ieee802154NetworkHost::onDataRequest(Ieee802154::DataRequest request) {
     }
 
     // Node will restart and reset its sequence number
-    _ieee802154.clearLastKnownSequenceNumberFor(request.source_address);
+    _ieee802154.clearLastKnownSequenceNumberFor(delivery.address);
   }
 
   // Firmware
-  if (firmware_to_send.has_value()) {
+  if (delivery.firmware.has_value()) {
     // Set same unique identifier for all firmware packages.
     uint32_t identifier = esp_random();
 
@@ -315,16 +345,16 @@ void Ieee802154NetworkHost::onDataRequest(Ieee802154::DataRequest request) {
     // Need to send three packages here.
 
     Ieee802154NetworkShared::PendingFirmwareWifiCredentialsResponseV1 wifi_response = {};
-    strncpy(wifi_response.wifi_ssid, firmware_to_send->wifi_ssid, sizeof(wifi_response.wifi_ssid));
-    strncpy(wifi_response.wifi_password, firmware_to_send->wifi_password, sizeof(wifi_response.wifi_password));
+    strncpy(wifi_response.wifi_ssid, delivery.firmware->wifi_ssid, sizeof(wifi_response.wifi_ssid));
+    strncpy(wifi_response.wifi_password, delivery.firmware->wifi_password, sizeof(wifi_response.wifi_password));
     wifi_response.identifier = identifier;
 
     auto encrypted = _gcm_encryption.encrypt(&wifi_response, sizeof(wifi_response));
     if (encrypted.empty()) {
       ESP_LOGE(Ieee802154NetworkHostLog::TAG, " -- failed to encrypt firmware wifi credentials");
     } else {
-      auto result = _ieee802154.transmit(request.source_address, encrypted.data(), encrypted.size(),
-                                         _configuration.data_frame_retries);
+      auto result =
+          _ieee802154.transmit(delivery.address, encrypted.data(), encrypted.size(), _configuration.data_frame_retries);
       if (result == Ieee802154::TransmitResult::Failure) {
         ESP_LOGW(Ieee802154NetworkHostLog::TAG,
                  " -- failed to send firmware wifi credentials to node (attempts: %u, errors: %u, last_error: %d)",
@@ -337,15 +367,15 @@ void Ieee802154NetworkHost::onDataRequest(Ieee802154::DataRequest request) {
     }
 
     Ieee802154NetworkShared::PendingFirmwareChecksumResponseV1 checksum_response = {};
-    strncpy(checksum_response.md5, firmware_to_send->md5, sizeof(checksum_response.md5));
+    strncpy(checksum_response.md5, delivery.firmware->md5, sizeof(checksum_response.md5));
     checksum_response.identifier = identifier;
 
     encrypted = _gcm_encryption.encrypt(&checksum_response, sizeof(checksum_response));
     if (encrypted.empty()) {
       ESP_LOGE(Ieee802154NetworkHostLog::TAG, " -- failed to encrypt firmware checksum");
     } else {
-      auto result = _ieee802154.transmit(request.source_address, encrypted.data(), encrypted.size(),
-                                         _configuration.data_frame_retries);
+      auto result =
+          _ieee802154.transmit(delivery.address, encrypted.data(), encrypted.size(), _configuration.data_frame_retries);
       if (result == Ieee802154::TransmitResult::Failure) {
         ESP_LOGW(Ieee802154NetworkHostLog::TAG,
                  " -- failed to send firmware checksum to node (attempts: %u, errors: %u, last_error: %d)",
@@ -358,15 +388,15 @@ void Ieee802154NetworkHost::onDataRequest(Ieee802154::DataRequest request) {
     }
 
     Ieee802154NetworkShared::PendingFirmwareUrlResponseV1 url_response = {};
-    strncpy(url_response.url, firmware_to_send->url, sizeof(url_response.url));
+    strncpy(url_response.url, delivery.firmware->url, sizeof(url_response.url));
     url_response.identifier = identifier;
 
     encrypted = _gcm_encryption.encrypt(&url_response, sizeof(url_response));
     if (encrypted.empty()) {
       ESP_LOGE(Ieee802154NetworkHostLog::TAG, " -- failed to encrypt firmware URL");
     } else {
-      auto result = _ieee802154.transmit(request.source_address, encrypted.data(), encrypted.size(),
-                                         _configuration.data_frame_retries);
+      auto result =
+          _ieee802154.transmit(delivery.address, encrypted.data(), encrypted.size(), _configuration.data_frame_retries);
       if (result == Ieee802154::TransmitResult::Failure) {
         ESP_LOGW(Ieee802154NetworkHostLog::TAG,
                  " -- failed to send firmware URL to node (attempts: %u, errors: %u, last_error: %d)", result.attempts,
@@ -379,19 +409,19 @@ void Ieee802154NetworkHost::onDataRequest(Ieee802154::DataRequest request) {
 
     // After sending firmware metadata, assume node will restart and forget its sequence number.
     // Don't block next message if the sequence number is the same.
-    _ieee802154.clearLastKnownSequenceNumberFor(request.source_address);
+    _ieee802154.clearLastKnownSequenceNumberFor(delivery.address);
   }
 
   // Tell the node that there is nothing more, so it can stop listening right away instead of waiting for a timeout.
   // Nodes that don't know this message ignore it. Not needed after forget host, as the node stops listening then.
-  if (!forget_host_to_send) {
+  if (!delivery.forget_host) {
     Ieee802154NetworkShared::PendingCompleteResponseV1 response;
     auto encrypted = _gcm_encryption.encrypt(&response, sizeof(response));
     if (encrypted.empty()) {
       ESP_LOGE(Ieee802154NetworkHostLog::TAG, " -- failed to encrypt pending complete response");
     } else {
-      auto result = _ieee802154.transmit(request.source_address, encrypted.data(), encrypted.size(),
-                                         _configuration.data_frame_retries);
+      auto result =
+          _ieee802154.transmit(delivery.address, encrypted.data(), encrypted.size(), _configuration.data_frame_retries);
       if (result == Ieee802154::TransmitResult::Failure) {
         ESP_LOGW(Ieee802154NetworkHostLog::TAG,
                  " -- failed to send pending complete to node (attempts: %u, errors: %u, last_error: %d)",
@@ -407,8 +437,8 @@ void Ieee802154NetworkHost::onDataRequest(Ieee802154::DataRequest request) {
   // We are done processing this node. Keep the pending bit if new data was queued while we were sending.
   {
     std::scoped_lock lock(_pending_mutex);
-    if (_have_pending_data.find(request.source_address) == _have_pending_data.end()) {
-      _ieee802154.clearPending(request.source_address);
+    if (_have_pending_data.find(delivery.address) == _have_pending_data.end()) {
+      _ieee802154.clearPending(delivery.address);
     }
   }
 }
@@ -496,3 +526,66 @@ bool Ieee802154NetworkHost::energyDetect(int8_t &power, uint32_t duration_symbol
 }
 
 uint64_t Ieee802154NetworkHost::deviceMacAddress() const { return _ieee802154.deviceMacAddress(); }
+
+uint32_t Ieee802154NetworkHost::droppedFrames() const { return _ieee802154.droppedFrames(); }
+
+void Ieee802154NetworkHost::startDeliveryTask() {
+  _delivery_queue = xQueueCreate(DELIVERY_QUEUE_SIZE, sizeof(PendingDelivery *));
+  _delivery_task_done = xSemaphoreCreateBinary();
+  if (_delivery_queue != nullptr && _delivery_task_done != nullptr &&
+      xTaskCreate(deliveryTask, "deliveryTask", DELIVERY_TASK_STACK_SIZE, this, DELIVERY_TASK_PRIORITY, nullptr) ==
+          pdPASS) {
+    return;
+  }
+
+  // Pending data is then sent from the receive task.
+  ESP_LOGW(Ieee802154NetworkHostLog::TAG, "Failed to start delivery task, sending from receive task");
+  if (_delivery_queue != nullptr) {
+    vQueueDelete(_delivery_queue);
+    _delivery_queue = nullptr;
+  }
+  if (_delivery_task_done != nullptr) {
+    vSemaphoreDelete(_delivery_task_done);
+    _delivery_task_done = nullptr;
+  }
+}
+
+void Ieee802154NetworkHost::stopDeliveryTask() {
+  if (_delivery_queue == nullptr) {
+    return;
+  }
+
+  // An empty delivery tells the task to stop. Put it first, so queued deliveries are dropped instead of sent.
+  PendingDelivery *stop = nullptr;
+  xQueueSendToFront(_delivery_queue, &stop, portMAX_DELAY);
+  xSemaphoreTake(_delivery_task_done, portMAX_DELAY);
+
+  vQueueDelete(_delivery_queue);
+  _delivery_queue = nullptr;
+  vSemaphoreDelete(_delivery_task_done);
+  _delivery_task_done = nullptr;
+}
+
+void Ieee802154NetworkHost::deliveryTask(void *pvParameters) {
+  auto _this = reinterpret_cast<Ieee802154NetworkHost *>(pvParameters);
+
+  PendingDelivery *delivery = nullptr;
+  while (xQueueReceive(_this->_delivery_queue, &delivery, portMAX_DELAY) == pdTRUE && delivery != nullptr) {
+    // Wait a bit after the data request, so the node is ready to receive. The delay may already have passed if this
+    // delivery had to wait for another node.
+    auto elapsed = xTaskGetTickCount() - delivery->requested_at;
+    if (elapsed < DELIVERY_DELAY_TICKS) {
+      vTaskDelay(DELIVERY_DELAY_TICKS - elapsed);
+    }
+    _this->deliver(*delivery);
+    delete delivery;
+  }
+
+  // Drop deliveries that did not get sent.
+  while (xQueueReceive(_this->_delivery_queue, &delivery, 0) == pdTRUE) {
+    delete delivery;
+  }
+
+  xSemaphoreGive(_this->_delivery_task_done);
+  vTaskDelete(nullptr);
+}

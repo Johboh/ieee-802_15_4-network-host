@@ -6,6 +6,10 @@
 #include <GCMEncryption.h>
 #include <Ieee802154.h>
 #include <cstdint>
+#include <freertos/FreeRTOS.h>
+#include <freertos/queue.h>
+#include <freertos/semphr.h>
+#include <freertos/task.h>
 #include <functional>
 #include <map>
 #include <mutex>
@@ -92,6 +96,12 @@ public:
      * @brief Enable promiscuous reception (receive all valid 802.15.4 frames, no auto-ACK).
      */
     bool promiscuous_mode = false;
+    /**
+     * @brief How many received frames can wait to be handled. When full, new frames are dropped after the radio has
+     * already ACKed them, so the node believes they were delivered. See droppedFrames().
+     * Defaults to 10.
+     */
+    uint8_t receive_queue_size = 10;
   };
 
   /**
@@ -123,6 +133,13 @@ public:
    * destination address for a sender).
    */
   uint64_t deviceMacAddress() const;
+
+  /**
+   * @brief Number of received frames dropped because the receive queue was full, since boot. The radio ACKs a frame
+   * before it is queued, so the node that sent a dropped frame believes it was delivered. See
+   * Configuration::receive_queue_size.
+   */
+  uint32_t droppedFrames() const;
 
   /**
    * @brief Change the 802.15.4 channel and apply it immediately to the radio hardware.
@@ -216,6 +233,26 @@ public:
 private:
   void onMessage(Ieee802154::Message message);
   void onDataRequest(Ieee802154::DataRequest request);
+
+  // Pending data taken for one data request, to be sent to the node.
+  struct PendingDelivery {
+    uint64_t address = 0;
+    TickType_t requested_at = 0;
+    std::optional<std::optional<uint64_t>> timestamp;
+    std::optional<std::vector<uint8_t>> payload;
+    bool forget_host = false;
+    std::optional<FirmwareUpdate> firmware;
+  };
+
+  void deliver(const PendingDelivery &delivery);
+  void startDeliveryTask();
+  void stopDeliveryTask();
+  static void deliveryTask(void *pvParameters);
+
+  // Pending data is sent from its own task, so frames from other nodes can be handled while sending.
+private:
+  QueueHandle_t _delivery_queue = nullptr;
+  SemaphoreHandle_t _delivery_task_done = nullptr;
 
 private:
   Ieee802154 _ieee802154;
