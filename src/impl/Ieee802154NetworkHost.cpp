@@ -186,6 +186,10 @@ void Ieee802154NetworkHost::onDataRequest(Ieee802154::DataRequest request) {
       }
 
       _have_pending_data.erase(request.source_address);
+    } else {
+      // Nothing to send. Make sure the radio does not keep telling this node there is data, or it would ask on every
+      // message.
+      _ieee802154.clearPending(request.source_address);
     }
   }
 
@@ -378,8 +382,13 @@ void Ieee802154NetworkHost::onDataRequest(Ieee802154::DataRequest request) {
     _ieee802154.clearLastKnownSequenceNumberFor(request.source_address);
   }
 
-  // We are done processing this node.
-  _ieee802154.clearPending(request.source_address);
+  // We are done processing this node. Keep the pending bit if new data was queued while we were sending.
+  {
+    std::scoped_lock lock(_pending_mutex);
+    if (_have_pending_data.find(request.source_address) == _have_pending_data.end()) {
+      _ieee802154.clearPending(request.source_address);
+    }
+  }
 }
 
 void Ieee802154NetworkHost::setPendingFirmware(uint64_t target_address, const FirmwareUpdate &firmware_update) {
@@ -387,8 +396,8 @@ void Ieee802154NetworkHost::setPendingFirmware(uint64_t target_address, const Fi
     std::scoped_lock lock(_pending_mutex);
     _pending_firmware[target_address] = firmware_update;
     _have_pending_data.emplace(target_address);
+    _ieee802154.setPending(target_address);
   }
-  _ieee802154.setPending(target_address);
 }
 
 void Ieee802154NetworkHost::setPendingTimestamp(uint64_t target_address, std::optional<uint64_t> timestamp) {
@@ -396,8 +405,8 @@ void Ieee802154NetworkHost::setPendingTimestamp(uint64_t target_address, std::op
     std::scoped_lock lock(_pending_mutex);
     _pending_timestamp[target_address] = timestamp;
     _have_pending_data.emplace(target_address);
+    _ieee802154.setPending(target_address);
   }
-  _ieee802154.setPending(target_address);
 }
 
 void Ieee802154NetworkHost::setPendingPayload(uint64_t target_address, const std::vector<uint8_t> &payload) {
@@ -409,8 +418,8 @@ void Ieee802154NetworkHost::setPendingPayload(uint64_t target_address, const std
     std::scoped_lock lock(_pending_mutex);
     _pending_payload[target_address] = payload;
     _have_pending_data.emplace(target_address);
+    _ieee802154.setPending(target_address);
   }
-  _ieee802154.setPending(target_address);
 }
 
 void Ieee802154NetworkHost::setPendingPayload(uint64_t target_address, const uint8_t *payload, uint8_t payload_size) {
@@ -426,8 +435,8 @@ void Ieee802154NetworkHost::setPendingPayload(uint64_t target_address, const uin
     std::scoped_lock lock(_pending_mutex);
     _pending_payload[target_address] = std::vector<uint8_t>(payload, payload + payload_size);
     _have_pending_data.emplace(target_address);
+    _ieee802154.setPending(target_address);
   }
-  _ieee802154.setPending(target_address);
 }
 
 void Ieee802154NetworkHost::setForgetHost(uint64_t target_address) {
@@ -435,8 +444,8 @@ void Ieee802154NetworkHost::setForgetHost(uint64_t target_address) {
     std::scoped_lock lock(_pending_mutex);
     _pending_forget_host.emplace(target_address);
     _have_pending_data.emplace(target_address);
+    _ieee802154.setPending(target_address);
   }
-  _ieee802154.setPending(target_address);
 }
 
 void Ieee802154NetworkHost::setChannel(uint8_t channel) {
