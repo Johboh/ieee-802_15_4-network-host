@@ -77,6 +77,7 @@ void Ieee802154NetworkHost::teardown() {
     _pending_payload.clear();
     _pending_timestamp.clear();
     _pending_forget_host.clear();
+    _pending_device_info_request.clear();
   }
 
   _initialized = false;
@@ -192,6 +193,37 @@ void Ieee802154NetworkHost::onMessage(Ieee802154::Message message) {
     break;
   }
 
+  case Ieee802154NetworkShared::MESSAGE_ID_DEVICE_INFO_V1: {
+    ESP_LOGI(Ieee802154NetworkHostLog::TAG, " -- Got DeviceInfoV1");
+    if (decrypted.size() < sizeof(Ieee802154NetworkShared::DeviceInfoV1)) {
+      ESP_LOGW(Ieee802154NetworkHostLog::TAG, " -- Device info packet too small: %d bytes", decrypted.size());
+      break;
+    }
+    Ieee802154NetworkShared::DeviceInfoV1 *device_info =
+        reinterpret_cast<Ieee802154NetworkShared::DeviceInfoV1 *>(decrypted.data());
+    if (device_info->parts == 0 || device_info->part >= device_info->parts) {
+      ESP_LOGW(Ieee802154NetworkHostLog::TAG, " -- Device info has invalid part %u of %u", device_info->part,
+               device_info->parts);
+      break;
+    }
+    ESP_LOGI(Ieee802154NetworkHostLog::TAG, "   -- Part %u of %u, %d bytes of fields", device_info->part + 1,
+             device_info->parts, decrypted.size() - sizeof(Ieee802154NetworkShared::DeviceInfoV1));
+
+    if (_on_node_device_info) {
+      _on_node_device_info({
+          .host = *this,
+          .source_address = message.source_address,
+          .rssi = message.rssi,
+          .lqi = message.lqi,
+          .part = device_info->part,
+          .parts = device_info->parts,
+          .fields =
+              std::vector<uint8_t>(decrypted.begin() + sizeof(Ieee802154NetworkShared::DeviceInfoV1), decrypted.end()),
+      });
+    }
+    break;
+  }
+
   default:
     ESP_LOGW(Ieee802154NetworkHostLog::TAG, " -- Got unhandled message %d", message_id);
     break;
@@ -212,6 +244,7 @@ void Ieee802154NetworkHost::onDataRequest(Ieee802154::DataRequest request) {
   bool has_forget_host = false;
   bool has_payload = false;
   bool has_timestamp = false;
+  bool has_device_info_request = false;
 
   {
     std::scoped_lock lock(_pending_mutex);
@@ -229,6 +262,13 @@ void Ieee802154NetworkHost::onDataRequest(Ieee802154::DataRequest request) {
         has_payload = true;
         delivery.payload = std::move(payload->second);
         _pending_payload.erase(payload);
+      }
+
+      auto device_info_it = _pending_device_info_request.find(request.source_address);
+      if (device_info_it != _pending_device_info_request.end()) {
+        has_device_info_request = true;
+        delivery.device_info_request = true;
+        _pending_device_info_request.erase(device_info_it);
       }
 
       auto forget_it = _pending_forget_host.find(request.source_address);
@@ -275,6 +315,7 @@ void Ieee802154NetworkHost::onDataRequest(Ieee802154::DataRequest request) {
         .has_forget_host = has_forget_host,
         .has_payload = has_payload,
         .has_timestamp = has_timestamp,
+        .has_device_info_request = has_device_info_request,
     });
   }
 
@@ -379,6 +420,27 @@ void Ieee802154NetworkHost::deliver(const PendingDelivery &delivery) {
           ESP_LOGI(Ieee802154NetworkHostLog::TAG, " -- sent payload to node (attempts: %u, ACK RSSI: %d, LQI: %u)",
                    result.attempts, result.ack_rssi, result.ack_lqi);
         }
+      }
+    }
+  }
+
+  // Device info request. Before forget host, as the node stops listening after that.
+  if (delivery.device_info_request) {
+    Ieee802154NetworkShared::SendDeviceInfoResponseV1 response;
+    auto encrypted = _gcm_encryption.encrypt(&response, sizeof(response));
+    if (encrypted.empty()) {
+      ESP_LOGE(Ieee802154NetworkHostLog::TAG, " -- failed to encrypt device info request");
+    } else {
+      auto result =
+          _ieee802154.transmit(delivery.address, encrypted.data(), encrypted.size(), _configuration.data_frame_retries);
+      if (result == Ieee802154::TransmitResult::Failure) {
+        ESP_LOGW(Ieee802154NetworkHostLog::TAG,
+                 " -- failed to send device info request to node (attempts: %u, errors: %u, last_error: %d)",
+                 result.attempts, result.errors, result.last_error);
+      } else {
+        ESP_LOGI(Ieee802154NetworkHostLog::TAG,
+                 " -- sent device info request to node (attempts: %u, ACK RSSI: %d, LQI: %u)", result.attempts,
+                 result.ack_rssi, result.ack_lqi);
       }
     }
   }
@@ -771,6 +833,15 @@ void Ieee802154NetworkHost::setForgetHost(uint64_t target_address) {
   {
     std::scoped_lock lock(_pending_mutex);
     _pending_forget_host.emplace(target_address);
+    _have_pending_data.emplace(target_address);
+    _ieee802154.setPending(target_address);
+  }
+}
+
+void Ieee802154NetworkHost::requestDeviceInfo(uint64_t target_address) {
+  {
+    std::scoped_lock lock(_pending_mutex);
+    _pending_device_info_request.emplace(target_address);
     _have_pending_data.emplace(target_address);
     _ieee802154.setPending(target_address);
   }

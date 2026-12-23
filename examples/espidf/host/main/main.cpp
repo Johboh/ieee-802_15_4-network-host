@@ -49,6 +49,19 @@ void app_main();
 }
 
 void app_main(void) {
+  _ieee802154_host.setOnNodeDeviceInfo([](Ieee802154NetworkHost::NodeDeviceInfo device_info) {
+    Ieee802154NetworkShared::DeviceInfoReader reader(device_info.fields.data(), device_info.fields.size());
+    Ieee802154NetworkShared::DeviceInfoField field;
+    while (reader.next(field)) {
+      uint32_t value = 0;
+      if (field.tag == Ieee802154NetworkShared::DEVICE_INFO_TAG_CHIP_MODEL && field.toUint(value)) {
+        // An esp_chip_model_t, like 13 for the ESP32-C6.
+        ESP_LOGI(LOG_TAG, "Node [0x%llx] has chip model %" PRIu32, device_info.source_address, value);
+      } else if (field.tag == Ieee802154NetworkShared::DEVICE_INFO_TAG_FLASH_SIZE && field.toUint(value)) {
+        ESP_LOGI(LOG_TAG, "Node [0x%llx] has %" PRIu32 " KB flash", device_info.source_address, value / 1024);
+      }
+    }
+  });
   _ieee802154_host.start();
   ESP_LOGI(LOG_TAG, "This device IEEE802.15.4 MAC: 0x%llx", _ieee802154_host.deviceMacAddress());
 

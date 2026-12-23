@@ -5,6 +5,7 @@
 
 #include <GCMEncryption.h>
 #include <Ieee802154.h>
+#include <Ieee802154NetworkShared.h>
 #include <cstdint>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
@@ -49,6 +50,7 @@ public:
     bool has_forget_host = false;
     bool has_payload = false;
     bool has_timestamp = false;
+    bool has_device_info_request = false;
   };
 
   typedef std::function<void(Ieee802154NetworkHost::NodeDataRequest data_request)> OnNodeDataRequest;
@@ -328,6 +330,41 @@ public:
    */
   void setForgetHost(uint64_t target_address);
 
+  /**
+   * Device information from a node, like chip, flash size and how the node updates its firmware. The node sends it in
+   * one or more parts, and each part is passed on as it arrives. A part has whole fields, so each part can be read on
+   * its own. When a node sends part 0, fields from its earlier parts can be forgotten.
+   */
+  struct NodeDeviceInfo {
+    Ieee802154NetworkHost &host;
+    uint64_t source_address = 0;
+    int8_t rssi = 0;
+    uint8_t lqi = 0;
+    uint8_t part = 0;  // Index of this part, from 0 to parts - 1.
+    uint8_t parts = 1; // Number of parts.
+    // Tag-length-value fields. Read them with Ieee802154NetworkShared::DeviceInfoReader, and see
+    // Ieee802154NetworkShared::DEVICE_INFO_TAG_* for the tags.
+    std::vector<uint8_t> fields;
+  };
+
+  typedef std::function<void(Ieee802154NetworkHost::NodeDeviceInfo device_info)> OnNodeDeviceInfo;
+
+  /**
+   * Set the callback for when a node sends its device information. Nodes with ieee-802_15_4-network-node 2.1.0 or later
+   * send it after host discovery, after their firmware changed, when the fields of the application change, and when
+   * asked to with requestDeviceInfo(). Set before start().
+   */
+  void setOnNodeDeviceInfo(OnNodeDeviceInfo on_node_device_info) { _on_node_device_info = on_node_device_info; }
+
+  /**
+   * Ask a node, when it asks for data, to send its device information. The node sends it at the end of the same
+   * wake-up, or on a later one, and it then arrives in the callback set with setOnNodeDeviceInfo(). Nodes before
+   * ieee-802_15_4-network-node 2.1.0 ignore the request.
+   *
+   * @param target_address the MAC address of the node to ask.
+   */
+  void requestDeviceInfo(uint64_t target_address);
+
 private:
   void onMessage(Ieee802154::Message message);
   void onDataRequest(Ieee802154::DataRequest request);
@@ -353,6 +390,7 @@ private:
     TickType_t requested_at = 0;
     std::optional<std::optional<uint64_t>> timestamp;
     std::optional<std::vector<uint8_t>> payload;
+    bool device_info_request = false;
     bool forget_host = false;
     std::optional<FirmwareUpdateWifi> firmware_wifi;
     std::optional<FirmwareUpdateIeee802154Offer> firmware_ieee802154;
@@ -383,6 +421,7 @@ private:
   OnNodeDataRequest _on_node_data_request;
   OnFirmwareChunkRequest _on_firmware_chunk_request;
   OnNodeFirmwareUpdateResult _on_node_firmware_update_result;
+  OnNodeDeviceInfo _on_node_device_info;
 
   // Pending states
 private:
@@ -401,4 +440,6 @@ private:
   std::map<uint64_t, std::optional<uint64_t>> _pending_timestamp;
   // Set of MAC of nodes that should forget the host.
   std::set<uint64_t> _pending_forget_host;
+  // Set of MAC of nodes that should send their device information.
+  std::set<uint64_t> _pending_device_info_request;
 };

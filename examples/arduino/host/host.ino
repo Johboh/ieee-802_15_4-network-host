@@ -42,6 +42,17 @@ Ieee802154NetworkHost _ieee802154_host(
 
 void setup() {
   Serial.begin(115200);
+  _ieee802154_host.setOnNodeDeviceInfo([](Ieee802154NetworkHost::NodeDeviceInfo device_info) {
+    Ieee802154NetworkShared::DeviceInfoReader reader(device_info.fields.data(), device_info.fields.size());
+    Ieee802154NetworkShared::DeviceInfoField field;
+    while (reader.next(field)) {
+      uint32_t value = 0;
+      if (field.tag == Ieee802154NetworkShared::DEVICE_INFO_TAG_CHIP_MODEL && field.toUint(value)) {
+        // An esp_chip_model_t, like 13 for the ESP32-C6.
+        Serial.printf("Node [0x%llx] has chip model %" PRIu32 "\n", device_info.source_address, value);
+      }
+    }
+  });
   _ieee802154_host.start();
   char print_buffer[64];
   snprintf(print_buffer, sizeof(print_buffer), "This device IEEE802.15.4 MAC: 0x%llx",

@@ -40,7 +40,7 @@
     {
       "owner": "johboh",
       "name": "ieee-802_15_4-network-shared",
-      "version": "^0.8.0"
+      "version": "^0.9.0"
     }
   ]
 }

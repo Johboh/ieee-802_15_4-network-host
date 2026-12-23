@@ -16,6 +16,7 @@ The primary use case for the IEEE 802.15.4 Network is to run a network of batter
 - **Generic firmware**: For boards with the same hardware, the same firmware can be used for all of them. No unique ID needs to be programmed into each board/node.
 - **Over The Air (OTA)**: A node can be updated over the air. Nodes report their firmware version upon handshake, and the host can offer a new firmware. The node downloads the firmware over Wi-Fi or over 802.15.4, flashes it, and restarts. See [Firmware updates](#firmware-updates).
 - **Remote configuration**: The host can send configuration or other payloads to configure the nodes, such as setting the wakeup period or similar parameters.
+- **Device information**: Nodes tell the host about themselves, like chip, flash size and how they update their firmware. See [Device information](#device-information).
 
 ### Package Flow and Challenge Requests
 ```mermaid
@@ -92,6 +93,24 @@ _ieee802154_host.setPendingFirmwareIeee802154(node_mac_address, firmware_update)
 ```
 
 In 2.0.0, `FirmwareUpdate` and `setPendingFirmware()` were renamed to `FirmwareUpdateWifi` and `setPendingFirmwareWifi()`.
+
+### Device information
+Nodes with [ieee-802_15_4-network-node](https://github.com/Johboh/ieee-802_15_4-network-node#device-information) 2.1.0 or later tell the host about themselves: chip model and revision, flash and PSRAM size, largest firmware they can update to, how they update their firmware, ESP-IDF and library version, the hardware, and fields of the application. They send it after they found a host with discovery, after their firmware changed (an update, a rollback or a flash over USB), when the application's own fields change, and when asked with `requestDeviceInfo()`.
+
+The host passes it to the callback set with `setOnNodeDeviceInfo()`, as tag-length-value fields. Read them with `DeviceInfoReader` from [ieee-802_15_4-network-shared](https://github.com/Johboh/ieee-802_15_4-network-shared). Unknown tags can be skipped, as new fields may be added. If the fields don't fit in one message, the node sends them in parts. Each part has whole fields, and is passed on as it arrives.
+
+```cpp
+_ieee802154_host.setOnNodeDeviceInfo([](Ieee802154NetworkHost::NodeDeviceInfo device_info) {
+  Ieee802154NetworkShared::DeviceInfoReader reader(device_info.fields.data(), device_info.fields.size());
+  Ieee802154NetworkShared::DeviceInfoField field;
+  while (reader.next(field)) {
+    uint32_t value = 0;
+    if (field.tag == Ieee802154NetworkShared::DEVICE_INFO_TAG_FLASH_SIZE && field.toUint(value)) {
+      ESP_LOGI(TAG, "Node 0x%llx has %" PRIu32 " KB flash", device_info.source_address, value / 1024);
+    }
+  }
+});
+```
 
 ### Examples
 - [Using Arduino IDE/CLI](examples/arduino/host/host.ino)
