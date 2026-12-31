@@ -9,7 +9,7 @@ dependencies:
     version: ">=1.0.9"
     require: public
   johboh/gcmencryption:
-    version: ">=1.0.0"
+    version: ">=1.0.1"
     require: public
   johboh/ieee-802_15_4-network-shared:
     version: ">=0.9.0"
